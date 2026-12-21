@@ -120,8 +120,10 @@ class BaseCausalLearner(ABC):
     Polars aligns rows by position. Supply treatment and outcome in the same
     row order as X. Predictions follow the input row order.
 
-    The first observed arm in dtype sort order is the effect reference.
-    Categorical values sort lexically and Enum values follow their declared order.
+    Pass reference_arm when predicting effects to choose the baseline. It must
+    appear in the training rows. By default, use the first observed arm in dtype
+    sort order. Categorical values sort lexically and Enum values follow their
+    declared order.
     """
 
     treatment_arms_: tuple[str, ...] = ("0", "1")
@@ -129,6 +131,16 @@ class BaseCausalLearner(ABC):
     def __init__(self, estimator: _Classifier) -> None:
         self.estimator: _Classifier = estimator
         self._feature_columns: list[str] | None = None
+
+    def _resolve_reference_arm(self, reference_arm: str | None) -> str:
+        if reference_arm is None:
+            return self.treatment_arms_[0]
+        if reference_arm not in self.treatment_arms_:
+            raise ValueError(
+                f"reference_arm {reference_arm!r} was not observed in training. "
+                f"Observed arms: {list(self.treatment_arms_)}."
+            )
+        return reference_arm
 
     @abstractmethod
     def fit(self, X: pl.DataFrame, treatment: pl.Series, outcome: BinaryLabels) -> Self:
@@ -138,20 +150,21 @@ class BaseCausalLearner(ABC):
     def predict_potential_outcomes(self, X: pl.DataFrame) -> pl.DataFrame:
         """Return a probability of outcome 1 for each treatment arm."""
 
-    def predict(self, X: pl.DataFrame) -> pl.DataFrame:
+    def predict(self, X: pl.DataFrame, *, reference_arm: str | None = None) -> pl.DataFrame:
         """Return outcome probabilities and each arm's effect versus the reference."""
+        reference_arm = self._resolve_reference_arm(reference_arm)
         predictions = self.predict_potential_outcomes(X)
-        reference_arm, *other_arms = self.treatment_arms_
         return predictions.with_columns(
             (pl.col(f"mu_{arm}") - pl.col(f"mu_{reference_arm}")).alias(
-                "effect" if len(other_arms) == 1 else f"effect_{arm}"
+                "effect" if len(self.treatment_arms_) == 2 else f"effect_{arm}"
             )
-            for arm in other_arms
+            for arm in self.treatment_arms_
+            if arm != reference_arm
         )
 
-    def predict_effect(self, X: pl.DataFrame) -> pl.Series:
-        """Return the treated minus control probability as a Series."""
-        return self.predict(X).get_column("effect")
+    def predict_effect(self, X: pl.DataFrame, *, reference_arm: str | None = None) -> pl.Series:
+        """Return the other arm's probability minus the reference probability."""
+        return self.predict(X, reference_arm=reference_arm).get_column("effect")
 
     def _prediction_features(self, X: pl.DataFrame) -> pl.DataFrame:
         if self._feature_columns is None:
@@ -183,10 +196,9 @@ class SLearner(BaseCausalLearner):
     def fit(self, X: pl.DataFrame, treatment: pl.Series, outcome: BinaryLabels) -> Self:
         dataset = _training_dataset(X, treatment, outcome)
         arms = dataset.treatment
-        if arms.n_unique() < 2:
-            raise ValueError("Training data must include at least two treatment arms.")
         treatment_arms: tuple[str, ...] = tuple(arms.unique().sort().to_list())
-
+        if len(treatment_arms) < 2:
+            raise ValueError("Training data must include at least two treatment arms.")
         X_with_treatment = X.with_columns(arms.alias(Columns.TREATMENT))
         self.estimator_ = clone(self.estimator).fit(X_with_treatment, dataset.outcomes)
         self.treatment_arms_ = treatment_arms
@@ -207,13 +219,16 @@ class SLearner(BaseCausalLearner):
             f"mu_{arm}": self._predict_arm(X, arm) for arm in self.treatment_arms_
         })
 
-    def predict_effect(self, X: pl.DataFrame, treatment_arm: str | None = None) -> pl.Series:
+    def predict_effect(
+        self, X: pl.DataFrame, treatment_arm: str | None = None, *, reference_arm: str | None = None
+    ) -> pl.Series:
         """Return the selected arm's effect versus the reference arm.
 
         With two arms, the non-reference arm is the default.
         """
         X = self._prediction_features(X)
-        reference_arm, *other_arms = self.treatment_arms_
+        reference_arm = self._resolve_reference_arm(reference_arm)
+        other_arms = [arm for arm in self.treatment_arms_ if arm != reference_arm]
         if treatment_arm is None and len(other_arms) == 1:
             treatment_arm = other_arms[0]
         if not isinstance(treatment_arm, str) or treatment_arm not in other_arms:
