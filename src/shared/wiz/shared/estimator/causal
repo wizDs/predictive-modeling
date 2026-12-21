@@ -1,0 +1,256 @@
+"""Estimate conditional treatment effects with probabilistic classifiers."""
+
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol, Self
+
+import numpy as np
+import polars as pl
+from numpy.typing import NDArray
+from sklearn.base import clone
+
+type BinaryLabels = pl.Series | Sequence[float] | NDArray[np.generic]
+type FloatArray = NDArray[np.float64]
+
+
+class Columns(StrEnum):
+    TREATMENT = "_treatment"
+    OUTCOME = "_outcome"
+
+
+@dataclass
+class DataSet:
+    """Polars training data with labels in the same row order as the features."""
+
+    features: pl.DataFrame
+    """Pre-treatment feature columns, one row per observation."""
+    treatment: pl.Series
+    """Assigned treatment arm for each row, with a Categorical or Enum dtype."""
+    outcomes: pl.Series
+    """Observed 0/1 outcome for each row."""
+
+    def validate(self) -> Self:
+        """Check the inputs and return this data set unchanged."""
+        _validate_features(self.features)
+        expected_row_count = self.features.height
+        _validate_treatment(self.treatment, expected_row_count)
+        _validate_binary_labels(self.outcomes, expected_row_count, name="outcome")
+        self._validate_unique_names()
+        return self
+
+    def _validate_unique_names(self) -> None:
+        column_names = [*self.features.columns, self.treatment.name, self.outcomes.name]
+        for column in Columns:
+            if column in column_names:
+                raise ValueError(f"Data contains the reserved {column.name.lower()} column '{column}'.")
+        if len(set(column_names)) != len(column_names):
+            raise ValueError("Feature, treatment, and outcome column names must be unique.")
+
+
+class _Classifier(Protocol):
+    """Interface used by the learners for a cloneable binary classifier."""
+
+    classes_: NDArray[np.generic]
+
+    def fit(self, X: pl.DataFrame, y: pl.Series, /) -> Self: ...
+
+    def predict_proba(self, X: pl.DataFrame, /) -> FloatArray: ...
+
+
+def _validate_features(X: pl.DataFrame) -> None:
+    if not isinstance(X, pl.DataFrame) or X.width == 0:
+        raise ValueError("X must be a Polars DataFrame with at least one feature column.")
+
+
+def _label_series(values: BinaryLabels, name: str) -> pl.Series:
+    # Polars wraps a zero-dimensional array as a single value.
+    if isinstance(values, np.ndarray) and values.ndim == 0:
+        raise ValueError(f"{name} must be one-dimensional.")
+    if isinstance(values, pl.Series):
+        return values if values.name else values.alias(name)
+    return pl.Series(name, values, strict=False)
+
+
+def _validate_label_series(labels: pl.Series, expected_row_count: int, name: str) -> None:
+    if not isinstance(labels, pl.Series):
+        raise ValueError(f"{name} must be a Polars Series.")
+    if labels.dtype.is_nested():
+        raise ValueError(f"{name} must be one-dimensional.")
+    if len(labels) != expected_row_count:
+        raise ValueError(f"{name} must have one value per row of X.")
+
+
+def _validate_binary_labels(labels: pl.Series, expected_row_count: int, name: str) -> None:
+    _validate_label_series(labels, expected_row_count, name)
+    if labels.null_count() or not (
+        labels.dtype == pl.Boolean
+        or (labels.dtype.is_numeric() and ((labels == 0) | (labels == 1)).all())
+    ):
+        raise ValueError(f"{name} must contain only binary labels 0 and 1.")
+
+
+def _validate_treatment(labels: pl.Series, expected_row_count: int) -> None:
+    _validate_label_series(labels, expected_row_count, name="treatment")
+    if labels.dtype not in (pl.Categorical, pl.Enum):
+        raise ValueError(f"treatment must have a Polars Categorical or Enum dtype, got {labels.dtype}.")
+    if labels.null_count():
+        raise ValueError("treatment must not contain null values.")
+
+
+def _training_dataset(X: pl.DataFrame, treatment: pl.Series, outcome: BinaryLabels) -> DataSet:
+    return DataSet(
+        features=X,
+        treatment=treatment,
+        outcomes=_label_series(outcome, name="outcome"),
+    ).validate()
+
+
+def _positive_probability(estimator: _Classifier, X: pl.DataFrame) -> FloatArray:
+    positive = np.flatnonzero(estimator.classes_ == 1)
+    if X.is_empty() or not positive.size:
+        return np.zeros(X.height, dtype=np.float64)
+    return estimator.predict_proba(X)[:, positive[0]]
+
+
+class BaseCausalLearner(ABC):
+    """Estimate outcome probabilities from pre-treatment features.
+
+    Polars aligns rows by position. Supply treatment and outcome in the same
+    row order as X. Predictions follow the input row order.
+
+    The first observed arm in dtype sort order is the effect reference.
+    Categorical values sort lexically and Enum values follow their declared order.
+    """
+
+    treatment_arms_: tuple[str, ...] = ("0", "1")
+
+    def __init__(self, estimator: _Classifier) -> None:
+        self.estimator: _Classifier = estimator
+        self._feature_columns: list[str] | None = None
+
+    @abstractmethod
+    def fit(self, X: pl.DataFrame, treatment: pl.Series, outcome: BinaryLabels) -> Self:
+        """Fit on features, categorical treatment assignments, and observed binary outcomes."""
+
+    @abstractmethod
+    def predict_potential_outcomes(self, X: pl.DataFrame) -> pl.DataFrame:
+        """Return a probability of outcome 1 for each treatment arm."""
+
+    def predict(self, X: pl.DataFrame) -> pl.DataFrame:
+        """Return outcome probabilities and each arm's effect versus the reference."""
+        predictions = self.predict_potential_outcomes(X)
+        reference_arm, *other_arms = self.treatment_arms_
+        return predictions.with_columns(
+            (pl.col(f"mu_{arm}") - pl.col(f"mu_{reference_arm}")).alias(
+                "effect" if len(other_arms) == 1 else f"effect_{arm}"
+            )
+            for arm in other_arms
+        )
+
+    def predict_effect(self, X: pl.DataFrame) -> pl.Series:
+        """Return the treated minus control probability as a Series."""
+        return self.predict(X).get_column("effect")
+
+    def _prediction_features(self, X: pl.DataFrame) -> pl.DataFrame:
+        if self._feature_columns is None:
+            raise RuntimeError("Call fit() before making predictions.")
+        _validate_features(X)
+        if X.columns == self._feature_columns:
+            return X
+        missing = sorted(set(self._feature_columns).difference(X.columns))
+        extra = sorted(set(X.columns).difference(self._feature_columns))
+        if missing or extra:
+            raise ValueError(
+                "Prediction features must match training columns. "
+                f"Missing: {missing}. Extra: {extra}."
+            )
+        return X.select(self._feature_columns)
+
+
+class SLearner(BaseCausalLearner):
+    """Fit one classifier for two or more mutually exclusive categorical treatment arms.
+
+    Treatment is appended as the last feature column under the reserved name
+    ``_treatment``. The estimator or its preprocessing pipeline must accept
+    a Polars categorical column.
+    """
+
+    estimator_: _Classifier
+    _treatment_dtype: pl.DataType
+
+    def fit(self, X: pl.DataFrame, treatment: pl.Series, outcome: BinaryLabels) -> Self:
+        dataset = _training_dataset(X, treatment, outcome)
+        arms = dataset.treatment
+        if arms.n_unique() < 2:
+            raise ValueError("Training data must include at least two treatment arms.")
+        treatment_arms: tuple[str, ...] = tuple(arms.unique().sort().to_list())
+
+        X_with_treatment = X.with_columns(arms.alias(Columns.TREATMENT))
+        self.estimator_ = clone(self.estimator).fit(X_with_treatment, dataset.outcomes)
+        self.treatment_arms_ = treatment_arms
+        self._treatment_dtype = arms.dtype
+        self._feature_columns = X.columns
+        return self
+
+    def _predict_arm(self, X: pl.DataFrame, treatment_arm: str) -> FloatArray:
+        X_with_treatment = X.with_columns(
+            pl.lit(treatment_arm, dtype=self._treatment_dtype).alias(Columns.TREATMENT)
+        )
+        return _positive_probability(self.estimator_, X_with_treatment)
+
+    def predict_potential_outcomes(self, X: pl.DataFrame) -> pl.DataFrame:
+        """Return one column per observed treatment arm, e.g. mu_0, mu_1, mu_2."""
+        X = self._prediction_features(X)
+        return pl.DataFrame({
+            f"mu_{arm}": self._predict_arm(X, arm) for arm in self.treatment_arms_
+        })
+
+    def predict_effect(self, X: pl.DataFrame, treatment_arm: str | None = None) -> pl.Series:
+        """Return the selected arm's effect versus the reference arm.
+
+        With two arms, the non-reference arm is the default.
+        """
+        X = self._prediction_features(X)
+        reference_arm, *other_arms = self.treatment_arms_
+        if treatment_arm is None and len(other_arms) == 1:
+            treatment_arm = other_arms[0]
+        if not isinstance(treatment_arm, str) or treatment_arm not in other_arms:
+            raise ValueError(f"treatment_arm must be one of {other_arms}.")
+        effect = self._predict_arm(X, treatment_arm) - self._predict_arm(X, reference_arm)
+        name = "effect" if len(other_arms) == 1 else f"effect_{treatment_arm}"
+        return pl.Series(name, effect)
+
+
+class TLearner(BaseCausalLearner):
+    """Fit independent classifiers for two categorical treatment arms."""
+
+    estimators_: dict[str, _Classifier]
+
+    def fit(self, X: pl.DataFrame, treatment: pl.Series, outcome: BinaryLabels) -> Self:
+        dataset = _training_dataset(X, treatment, outcome)
+        arms = dataset.treatment
+        treatment_arms: tuple[str, ...] = tuple(arms.unique().sort().to_list())
+        if len(treatment_arms) != 2:
+            raise ValueError("Training data must include exactly two treatment arms.")
+        outcomes = dataset.outcomes.cast(pl.Int8)
+        estimators: dict[str, _Classifier] = {}
+        for arm in treatment_arms:
+            rows = arms == arm
+            arm_outcomes = outcomes.filter(rows)
+            if arm_outcomes.n_unique() != 2:
+                raise ValueError(f"Treatment arm {arm} must contain both outcome classes.")
+            estimators[arm] = clone(self.estimator).fit(X.filter(rows), arm_outcomes)
+
+        self.estimators_ = estimators
+        self.treatment_arms_ = treatment_arms
+        self._feature_columns = X.columns
+        return self
+
+    def predict_potential_outcomes(self, X: pl.DataFrame) -> pl.DataFrame:
+        X = self._prediction_features(X)
+        return pl.DataFrame({
+            f"mu_{arm}": _positive_probability(self.estimators_[arm], X)
+            for arm in self.treatment_arms_
+        })
