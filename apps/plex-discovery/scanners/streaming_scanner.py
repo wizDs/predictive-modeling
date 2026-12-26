@@ -12,6 +12,7 @@ from database.repository import ApiCacheStore, recorded_scan
 from integrations.http import ApiError
 from integrations.tmdb_client import TmdbClient
 from integrations.watchmode_client import WatchmodeClient
+from services.discovery import WATCHABLE
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +56,11 @@ def candidates(session: Session, settings: Settings, today: date) -> list[tuple[
             (StreamingAvailability.tmdb_id == Movie.tmdb_id)
             & (StreamingAvailability.media_type == "movie"),
         )
-        .where(Movie.plex_present.is_(False), StreamingAvailability.removed_at.is_(None))
+        .where(
+            Movie.plex_present.is_(False),
+            StreamingAvailability.removed_at.is_(None),
+            StreamingAvailability.availability_type.in_(WATCHABLE),
+        )
         .distinct()
     )
     found = [("tv", i) for i in followed] + [("movie", i) for i in movies] + [("tv", i) for i in new_shows]

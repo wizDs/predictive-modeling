@@ -211,3 +211,36 @@ def test_expired_watchmode_cache_is_deleted(sessions: sessionmaker[Session]) -> 
     store.purge("watchmode:", timedelta(0))
     with sessions() as session:
         assert list(session.scalars(select(ApiCache.key))) == ["tmdb:/a"]
+
+
+def test_movie_deleted_on_tmdb_is_not_new(sessions: sessionmaker[Session], settings: Settings) -> None:
+    full_scan(sessions, settings, FakePlex())
+    routes = {k: v for k, v in ROUTES.items() if k != "/movie/3"}
+    routes["/discover/movie"] = {"results": [], "total_pages": 1}
+    with sessions.begin() as session:
+        session.query(ApiCache).delete()
+    discover_movies(sessions, TmdbClient(fake_api(sessions, routes)), settings, TODAY)
+
+    with sessions() as session:
+        report = build_report(session, settings, TODAY + timedelta(days=31))
+        assert set(session.scalars(select(ScanHistory.status))) == {"success"}
+    assert "Future Film (2026)" not in titles(report, "new_movies")
+
+
+def test_rent_only_movies_are_not_rechecked_forever(
+    sessions: sessionmaker[Session], settings: Settings
+) -> None:
+    full_scan(sessions, settings, FakePlex())
+    with sessions.begin() as session:
+        record_availability(session, "movie", 2, "DK", "tmdb", [("Viaplay", "rent")], utcnow())
+    with sessions() as session:
+        assert ("movie", 2) not in candidates(session, settings, TODAY + timedelta(days=500))
+
+
+def test_movie_genre_names_match_tv_genres(sessions: sessionmaker[Session], settings: Settings) -> None:
+    full_scan(sessions, settings, FakePlex())
+    with sessions.begin() as session:
+        session.add(TvShow(title="Space", genres="Sci-Fi & Fantasy", first_air_date=TODAY))
+    with sessions() as session:
+        report = build_report(session, settings.model_copy(update={"genres": "Science Fiction"}), TODAY)
+    assert titles(report, "new_series") == ["Space"]

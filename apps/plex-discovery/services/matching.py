@@ -57,6 +57,9 @@ class MatchIndex[T: Identifiable]:
         for key in _title_keys(item):
             self._by_title.setdefault(key, []).append(item)
 
+    def find_tmdb(self, tmdb_id: int) -> T | None:
+        return self._by_tmdb.get(tmdb_id)
+
     def find(self, item: Identifiable) -> T | None:
         if item.imdb_id and (found := self._by_imdb.get(item.imdb_id)):
             return found

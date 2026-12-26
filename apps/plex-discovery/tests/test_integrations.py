@@ -94,3 +94,13 @@ def test_webhook_waits_out_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("time.sleep", delays.append)
     post_json("discord", "http://test", {"content": "x"})
     assert delays == [0.5]
+
+
+def test_webhook_reads_telegram_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    limited = httpx.Response(429, json={"parameters": {"retry_after": 30}})
+    answers = iter([limited, httpx.Response(200)])
+    delays: list[float] = []
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: next(answers))
+    monkeypatch.setattr("time.sleep", delays.append)
+    post_json("telegram", "http://test", {"text": "x"})
+    assert delays == [30.0]

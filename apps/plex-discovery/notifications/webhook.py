@@ -19,6 +19,16 @@ def split_message(text: str, limit: int) -> list[str]:
     return [*chunks, current] if current else chunks
 
 
+def _retry_after(response: httpx.Response, attempt: int) -> float:
+    """Discord sends a Retry-After header; Telegram puts parameters.retry_after in the body."""
+    try:
+        if header := response.headers.get("Retry-After"):
+            return float(header)
+        return float(response.json()["parameters"]["retry_after"])
+    except (ValueError, KeyError, TypeError):
+        return float(2**attempt)
+
+
 def post_json(channel: str, url: str, payload: dict[str, str]) -> None:
     # The URL contains the secret token, so httpx's own exceptions must not propagate.
     # A long message is several posts in a row, which these services rate-limit.
@@ -29,10 +39,6 @@ def post_json(channel: str, url: str, payload: dict[str, str]) -> None:
             raise RuntimeError(f"{channel}: {type(error).__name__}") from None
         if response.status_code != 429 or attempt == ATTEMPTS - 1:
             break
-        try:
-            delay = float(response.headers.get("Retry-After", ""))
-        except ValueError:
-            delay = float(2**attempt)
-        time.sleep(min(delay, 60.0))
+        time.sleep(min(_retry_after(response, attempt), 60.0))
     if not response.is_success:
         raise RuntimeError(f"{channel}: HTTP {response.status_code}")
