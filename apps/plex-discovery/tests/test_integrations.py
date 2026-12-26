@@ -1,0 +1,87 @@
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from sqlalchemy.orm import Session, sessionmaker
+
+from conftest import fake_api
+from integrations.http import ApiError
+from integrations.plex_client import PlexClient, parse_guids
+from integrations.tmdb_client import TmdbClient
+from integrations.watchmode_client import WatchmodeClient
+from notifications.webhook import split_message
+
+
+def test_parse_guids() -> None:
+    assert parse_guids(["plex://movie/abc", "imdb://tt0133093", "tmdb://603"]) == ("tt0133093", 603)
+    legacy = ["com.plexapp.agents.themoviedb://603?lang=en"]
+    assert parse_guids(legacy) == (None, 603)
+    assert parse_guids(["com.plexapp.agents.imdb://tt1?lang=da"]) == ("tt1", None)
+
+
+def test_plex_episodes_are_attached_to_their_show() -> None:
+    show = SimpleNamespace(
+        ratingKey=7, title="Severance", originalTitle=None, year=2022, guid="plex://show/x",
+        guids=[SimpleNamespace(id="tmdb://95396")], originallyAvailableAt=None, genres=[],
+        audienceRating=None, rating=8.4, leafCount=1, viewedLeafCount=1,
+    )
+    episode = SimpleNamespace(
+        grandparentRatingKey=7, parentIndex=1, index=2, title="Half Loop",
+        originallyAvailableAt=None, viewCount=1,
+    )
+    section = SimpleNamespace(type="show", all=lambda: [show], searchEpisodes=lambda: [episode])
+    client = PlexClient.__new__(PlexClient)
+    client._server = SimpleNamespace(library=SimpleNamespace(sections=lambda: [section]))  # type: ignore[assignment]
+
+    [result] = client.shows()
+
+    assert (result.tmdb_id, result.watched, result.rating) == (95396, True, 8.4)
+    assert [(e.season_number, e.episode_number) for e in result.episodes] == [(1, 2)]
+    assert show._autoReload is False and episode._autoReload is False
+
+
+def test_retries_rate_limit_then_caches(sessions: sessionmaker[Session]) -> None:
+    calls: list[str] = []
+    answers = iter([httpx.Response(429, headers={"Retry-After": "1"}), httpx.Response(200, json=[1])])
+    api = fake_api(sessions, {"/x": lambda _: next(answers)}, calls)
+    from datetime import timedelta
+
+    assert api.get("/x", ttl=timedelta(hours=1)) == [1]
+    assert api.get("/x", ttl=timedelta(hours=1)) == [1]
+    assert len(calls) == 2
+
+
+def test_client_errors_are_not_retried(sessions: sessionmaker[Session]) -> None:
+    calls: list[str] = []
+    api = fake_api(sessions, {}, calls)
+    with pytest.raises(ApiError) as error:
+        api.get("/missing", {"api_key": "secret"})
+    assert error.value.status == 404 and "secret" not in str(error.value)
+    assert len(calls) == 1
+
+
+def test_tmdb_watch_providers(sessions: sessionmaker[Session]) -> None:
+    body = {"results": {"DK": {"flatrate": [{"provider_name": "Netflix"}], "rent": [{"provider_name": "Viaplay"}]},
+                        "US": {"flatrate": [{"provider_name": "Hulu"}]}}}
+    tmdb = TmdbClient(fake_api(sessions, {"/movie/1/watch/providers": body}))
+    assert tmdb.watch_providers("movie", 1, "DK") == [("Netflix", "sub"), ("Viaplay", "rent")]
+
+
+def test_watchmode_sources_and_quota(sessions: sessionmaker[Session]) -> None:
+    routes: dict[str, Any] = {
+        "/search/": {"title_results": [{"id": 42}]},
+        "/title/42/sources/": [
+            {"name": "Netflix", "type": "sub", "region": "DK"},
+            {"name": "Netflix", "type": "sub", "region": "DK"},
+            {"name": "Hulu", "type": "sub", "region": "US"},
+        ],
+        "/status/": {"quota": 2500, "quotaUsed": 2499},
+    }
+    client = WatchmodeClient(fake_api(sessions, routes))
+    assert client.sources("movie", 1, "DK") == [("Netflix", "sub")]
+    assert client.has_credits() is False
+
+
+def test_split_message() -> None:
+    assert split_message("aaaa\nbbbb\ncc", 7) == ["aaaa", "bbbb\ncc"]
