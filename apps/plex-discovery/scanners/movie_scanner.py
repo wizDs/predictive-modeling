@@ -78,9 +78,9 @@ def discover_movies(
                 try:
                     details = tmdb.movie(tmdb_id)
                 except ApiError as error:
-                    stored = index.find_tmdb(tmdb_id)
-                    if error.status == 404 and stored and not stored.plex_present:
-                        stored.release_date = None  # Deleted on TMDb: it will not premiere.
+                    gone = index.find_tmdb(tmdb_id)
+                    if error.status == 404 and gone and not gone.plex_present:
+                        gone.release_date = None  # Deleted on TMDb: it will not premiere.
                         session.commit()
                     else:
                         scan.fail(f"movie {tmdb_id}", error)
