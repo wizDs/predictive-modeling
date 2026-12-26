@@ -20,6 +20,11 @@ def parse_date(value: str | None) -> date | None:
     return date.fromisoformat(value) if value else None
 
 
+def genre_names(details: dict[str, Any]) -> str | None:
+    """Genres in the comma-separated form the database stores."""
+    return ",".join(g["name"] for g in details.get("genres", [])) or None
+
+
 class TmdbClient:
     def __init__(self, api: ApiClient) -> None:
         self._api = api

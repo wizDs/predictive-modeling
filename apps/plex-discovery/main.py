@@ -103,6 +103,9 @@ def scan(settings: Settings, sessions: sessionmaker[Session], which: tuple[str, 
     def tmdb() -> tmdb_client.TmdbClient:
         return make_tmdb(settings, sessions)
 
+    # Discover queries are keyed by date, so old responses would otherwise pile up.
+    ApiCacheStore(sessions).purge("tmdb:", tmdb_client.LOOKUP_TTL)
+
     steps: dict[str, list[tuple[str, Callable[[], object]]]] = {
         "plex": [
             ("Plex movies", lambda: sync_plex_movies(sessions, make_plex(settings))),

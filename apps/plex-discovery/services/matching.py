@@ -2,7 +2,10 @@
 
 import re
 import unicodedata
-from typing import Protocol
+from collections.abc import Mapping
+from typing import Any, Protocol
+
+from sqlalchemy.orm import Session
 
 
 class Identifiable(Protocol):
@@ -70,3 +73,19 @@ class MatchIndex[T: Identifiable]:
                 if not _conflicting(item, candidate):
                     return candidate
         return None
+
+
+def upsert_from_plex[T: Identifiable](
+    session: Session, index: MatchIndex[T], candidate: T, fields: Mapping[str, Any]
+) -> T:
+    """Merge a Plex item into the row it matches, or add it; empty values never overwrite."""
+    row = index.find(candidate)
+    if row is None:
+        session.add(candidate)
+        index.add(candidate)
+        return candidate
+    for name, value in fields.items():
+        if value is not None:
+            setattr(row, name, value)
+    setattr(row, "plex_present", True)
+    return row

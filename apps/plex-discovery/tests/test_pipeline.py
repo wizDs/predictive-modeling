@@ -244,3 +244,22 @@ def test_movie_genre_names_match_tv_genres(sessions: sessionmaker[Session], sett
     with sessions() as session:
         report = build_report(session, settings.model_copy(update={"genres": "Science Fiction"}), TODAY)
     assert titles(report, "new_series") == ["Space"]
+
+
+def test_postponed_new_series_is_refreshed(
+    sessions: sessionmaker[Session], settings: Settings
+) -> None:
+    routes = dict(ROUTES)
+    routes["/discover/tv"] = {"results": [{"id": 5}], "total_pages": 1}
+    routes["/tv/5"] = {"name": "Later", "first_air_date": day(10), "seasons": []}
+    discover_shows(sessions, TmdbClient(fake_api(sessions, routes)), settings, TODAY)
+
+    routes["/discover/tv"] = {"results": [], "total_pages": 1}
+    routes["/tv/5"] = {"name": "Later", "first_air_date": day(400), "seasons": []}
+    with sessions.begin() as session:
+        session.query(ApiCache).delete()
+    discover_shows(sessions, TmdbClient(fake_api(sessions, routes)), settings, TODAY)
+
+    with sessions() as session:
+        report = build_report(session, settings, TODAY + timedelta(days=11))
+    assert titles(report, "new_series") == []

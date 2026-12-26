@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
 from conftest import fake_api
-from integrations.http import ApiError
+from integrations.http import ApiError, AuthError
 from integrations.plex_client import PlexClient, parse_guids
 from integrations.tmdb_client import TmdbClient
 from integrations.watchmode_client import WatchmodeClient
@@ -80,7 +80,7 @@ def test_watchmode_sources_and_quota(sessions: sessionmaker[Session]) -> None:
     }
     client = WatchmodeClient(fake_api(sessions, routes))
     assert client.sources("movie", 1, "DK") == [("Netflix", "sub")]
-    assert client.has_credits() is False
+    assert client.remaining_credits() == 1
 
 
 def test_split_message() -> None:
@@ -104,3 +104,9 @@ def test_webhook_reads_telegram_retry_after(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr("time.sleep", delays.append)
     post_json("telegram", "http://test", {"text": "x"})
     assert delays == [30.0]
+
+
+def test_rejected_credentials_are_not_a_per_title_error(sessions: sessionmaker[Session]) -> None:
+    api = fake_api(sessions, {"/x": lambda _: httpx.Response(401)})
+    with pytest.raises(AuthError):
+        api.get("/x")

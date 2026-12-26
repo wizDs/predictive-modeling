@@ -24,9 +24,9 @@ class WatchmodeClient:
         """Quota and usage for the current month. Costs no credits."""
         return self._api.get("/status/")
 
-    def has_credits(self) -> bool:
+    def remaining_credits(self) -> int:
         status = self.status()
-        return status["quotaUsed"] + 2 <= status["quota"]
+        return status["quota"] - status["quotaUsed"]
 
     def _watchmode_id(self, media_type: str, tmdb_id: int) -> int | None:
         params = {"search_field": f"tmdb_{media_type}_id", "search_value": tmdb_id}

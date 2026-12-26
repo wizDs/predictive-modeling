@@ -2,7 +2,7 @@
 
 import html
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import date
 from pathlib import Path
 
@@ -32,11 +32,15 @@ def _row(finding: Finding) -> tuple[str, str, str, str]:
     )
 
 
+def _by_section(findings: list[Finding]) -> Iterator[tuple[str, list[Finding]]]:
+    for section, heading in SECTIONS.items():
+        yield heading, [f for f in findings if f.section == section]
+
+
 def render_markdown(report: Report, new_keys: set[str], today: date) -> str:
     lines = [f"# Plex discovery report {today}", ""]
     lines += [f"> {w}" for w in report.warnings]
-    for section, heading in SECTIONS.items():
-        items = [f for f in report.findings if f.section == section]
+    for heading, items in _by_section(report.findings):
         lines += ["", f"## {heading} ({len(items)})", ""]
         if not items:
             lines.append("Nothing.")
@@ -58,8 +62,7 @@ def render_html(report: Report, new_keys: set[str], today: date) -> str:
         f"<h1>Plex discovery report {today}</h1>",
     ]
     parts += [f"<p><em>{html.escape(w)}</em></p>" for w in report.warnings]
-    for section, heading in SECTIONS.items():
-        items = [f for f in report.findings if f.section == section]
+    for heading, items in _by_section(report.findings):
         parts.append(f"<h2>{heading} ({len(items)})</h2>")
         if not items:
             parts.append("<p>Nothing.</p>")
@@ -76,8 +79,7 @@ def render_html(report: Report, new_keys: set[str], today: date) -> str:
 
 def render_text(findings: list[Finding]) -> str:
     lines: list[str] = []
-    for section, heading in SECTIONS.items():
-        items = [f for f in findings if f.section == section]
+    for heading, items in _by_section(findings):
         if not items:
             continue
         lines += ["", heading]

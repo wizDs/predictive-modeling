@@ -104,7 +104,6 @@ class StreamingAvailability(Base):
     # True when found on the first check of a title, so it is not known to be a new arrival.
     baseline: Mapped[bool]
     first_seen: Mapped[datetime] = mapped_column(default=utcnow)
-    last_checked: Mapped[datetime] = mapped_column(default=utcnow)
     removed_at: Mapped[datetime | None]
 
 

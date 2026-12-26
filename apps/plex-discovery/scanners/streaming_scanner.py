@@ -3,7 +3,7 @@
 import logging
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import ColumnElement, delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from config.settings import Settings
@@ -12,7 +12,7 @@ from database.repository import ApiCacheStore, recorded_scan
 from integrations.http import ApiError
 from integrations.tmdb_client import TmdbClient
 from integrations.watchmode_client import WatchmodeClient
-from services.discovery import WATCHABLE
+from services.discovery import WATCHABLE, movie_wanted, passes_filters
 
 log = logging.getLogger(__name__)
 
@@ -21,51 +21,57 @@ WATCHMODE_MAX_AGE = timedelta(days=29)  # A day of margin for a daily schedule.
 
 
 def candidates(session: Session, settings: Settings, today: date) -> list[tuple[str, int]]:
-    """(media_type, tmdb_id) for released titles worth checking."""
+    """(media_type, tmdb_id) for released titles the report can mention."""
     cutoff = today - timedelta(days=settings.lookback_days)
-    movies = session.scalars(
-        select(Movie.tmdb_id).where(
-            Movie.tmdb_id.is_not(None),
-            Movie.plex_present.is_(False),
-            Movie.release_date.between(today - timedelta(days=365), today),
-        )
-    )
-    new_shows = session.scalars(
-        select(TvShow.tmdb_id).where(
-            TvShow.tmdb_id.is_not(None),
-            TvShow.plex_present.is_(False),
-            TvShow.first_air_date.between(cutoff, today),
-        )
-    )
     followed = session.scalars(
         select(TvShow.tmdb_id)
         .join(Episode)
         .where(
-            TvShow.tmdb_id.is_not(None),
             TvShow.plex_present,
             Episode.plex_present.is_(False),
             Episode.air_date.between(cutoff, today),
         )
-        .distinct()
     )
     # Titles the report lists as available must keep being rechecked, however old they are.
-    listed = session.scalars(
-        select(Movie.tmdb_id)
-        .join(
-            StreamingAvailability,
-            (StreamingAvailability.tmdb_id == Movie.tmdb_id)
-            & (StreamingAvailability.media_type == "movie"),
+    listed = set(
+        session.scalars(
+            select(StreamingAvailability.tmdb_id).where(
+                StreamingAvailability.media_type == "movie",
+                StreamingAvailability.removed_at.is_(None),
+                StreamingAvailability.availability_type.in_(WATCHABLE),
+            )
         )
-        .where(
-            Movie.plex_present.is_(False),
-            StreamingAvailability.removed_at.is_(None),
-            StreamingAvailability.availability_type.in_(WATCHABLE),
-        )
-        .distinct()
     )
-    found = [("tv", i) for i in followed] + [("movie", i) for i in movies] + [("tv", i) for i in new_shows]
-    found += [("movie", i) for i in listed]
+    movies = [
+        movie.tmdb_id
+        for movie in session.scalars(select(Movie).where(Movie.plex_present.is_(False)))
+        if movie.release_date
+        and movie.release_date <= today
+        and (movie.release_date >= today - timedelta(days=365) or movie.tmdb_id in listed)
+        and movie_wanted(settings, movie, today)
+    ]
+    new_shows = [
+        show.tmdb_id
+        for show in session.scalars(
+            select(TvShow).where(
+                TvShow.plex_present.is_(False), TvShow.first_air_date.between(cutoff, today)
+            )
+        )
+        if passes_filters(settings, show.genres, None)
+    ]
+    found = [("tv", i) for i in followed]
+    found += [("movie", i) for i in movies] + [("tv", i) for i in new_shows]
     return list(dict.fromkeys((media, i) for media, i in found if i is not None))
+
+
+def _offers_for(
+    tmdb_id: int, media_type: str, country: str
+) -> tuple[ColumnElement[bool], ...]:
+    return (
+        StreamingAvailability.tmdb_id == tmdb_id,
+        StreamingAvailability.media_type == media_type,
+        StreamingAvailability.country == country,
+    )
 
 
 def record_availability(
@@ -78,35 +84,25 @@ def record_availability(
     now: datetime,
 ) -> None:
     """Diff the offers against what is stored, opening and closing rows."""
+    title = _offers_for(tmdb_id, media_type, country)
     check = session.get(StreamingCheck, (tmdb_id, media_type, country))
-    rows = select(StreamingAvailability).where(
-        StreamingAvailability.tmdb_id == tmdb_id,
-        StreamingAvailability.media_type == media_type,
-        StreamingAvailability.country == country,
-    )
-    # Providers are named differently per source, so a switch starts from a new baseline.
-    if check is not None and check.source != source:
-        for row in session.scalars(rows):
-            session.delete(row)
-        check.source = source
-        baseline = True
-    else:
-        baseline = check is None
+    baseline = check is None or check.source != source
     if check is None:
-        check = StreamingCheck(
-            tmdb_id=tmdb_id, media_type=media_type, country=country, source=source, last_checked=now
-        )
+        check = StreamingCheck(tmdb_id=tmdb_id, media_type=media_type, country=country)
         session.add(check)
+    elif baseline:
+        # Providers are named differently per source, so a switch starts from a new baseline.
+        session.execute(delete(StreamingAvailability).where(*title))
+    check.source = source
     check.last_checked = now
 
+    rows = select(StreamingAvailability).where(*title, StreamingAvailability.removed_at.is_(None))
     active = {
         (r.provider, r.availability_type): r
-        for r in session.scalars(rows.where(StreamingAvailability.removed_at.is_(None)))
+        for r in session.scalars(rows)
     }
     for provider, availability in offers:
-        if existing := active.pop((provider, availability), None):
-            existing.last_checked = now
-        else:
+        if not active.pop((provider, availability), None):
             session.add(
                 StreamingAvailability(
                     tmdb_id=tmdb_id,
@@ -116,12 +112,10 @@ def record_availability(
                     availability_type=availability,
                     baseline=baseline,
                     first_seen=now,
-                    last_checked=now,
                 )
             )
     for row in active.values():
         row.removed_at = now
-        row.last_checked = now
 
 
 def purge_expired_watchmode_data(session: Session, now: datetime) -> None:
@@ -129,13 +123,8 @@ def purge_expired_watchmode_data(session: Session, now: datetime) -> None:
         StreamingCheck.source == "watchmode", StreamingCheck.last_checked < now - WATCHMODE_MAX_AGE
     )
     for check in session.scalars(expired):
-        session.execute(
-            delete(StreamingAvailability).where(
-                StreamingAvailability.tmdb_id == check.tmdb_id,
-                StreamingAvailability.media_type == check.media_type,
-                StreamingAvailability.country == check.country,
-            )
-        )
+        title = _offers_for(check.tmdb_id, check.media_type, check.country)
+        session.execute(delete(StreamingAvailability).where(*title))
         session.delete(check)
 
 
@@ -166,19 +155,19 @@ def scan_streaming(
         # Never-checked titles first, then the stalest.
         due.sort(key=lambda key: checks[key].last_checked if key in checks else datetime.min)
 
+        credits = watchmode.remaining_credits() if watchmode else 0
         for media_type, tmdb_id in due[: settings.streaming_max_titles]:
             try:
                 if watchmode:
-                    if not watchmode.has_credits():
+                    if credits < 2:
                         log.warning("Watchmode monthly credits are used up; stopping early")
                         scan.failed += 1
                         break
+                    credits -= 2  # At most: ID lookup plus sources.
                     offers = watchmode.sources(media_type, tmdb_id, country)
                 else:
                     offers = tmdb.watch_providers(media_type, tmdb_id, country)
             except ApiError as error:
-                if error.status in (401, 403):
-                    raise  # A bad key or a country outside the plan fails for every title.
                 scan.fail(f"{media_type} {tmdb_id}", error)
                 continue
             with sessions.begin() as session:

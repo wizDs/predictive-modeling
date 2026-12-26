@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from config.settings import Settings
-from database.models import Movie, StreamingAvailability, TvShow
+from database.models import Movie, StreamingAvailability, StreamingCheck, TvShow
 from database.repository import has_successful_scan
 
 # Availability that costs nothing extra to watch.
@@ -64,12 +64,21 @@ def _providers(offers: list[StreamingAvailability]) -> str:
     return ", ".join(f"{name} ({'/'.join(labels)})" for name, labels in sorted(by_provider.items()))
 
 
-def _passes_filters(settings: Settings, genres: str | None, rating: float | None) -> bool:
+def passes_filters(settings: Settings, genres: str | None, rating: float | None) -> bool:
     wanted = settings.genre_filter
     wanted |= {TV_GENRE_ALIASES[g] for g in wanted if g in TV_GENRE_ALIASES}
     if wanted and not wanted & {g.casefold() for g in (genres or "").split(",")}:
         return False
     return rating is None or rating >= settings.min_rating
+
+
+def movie_wanted(settings: Settings, movie: Movie, today: date) -> bool:
+    """The configured genre, rating and vote filters, for a movie with a release date."""
+    released = movie.release_date is not None and movie.release_date <= today
+    # Upcoming movies have no meaningful rating or votes yet.
+    if released and movie.vote_count is not None and movie.vote_count < settings.min_votes:
+        return False
+    return passes_filters(settings, movie.genres, movie.rating if released else None)
 
 
 def _label(title: str, year: int | None) -> str:
@@ -88,9 +97,17 @@ def build_report(session: Session, settings: Settings, today: date) -> Report:
             )
         )
     )
+    # An offer's age is that of the last lookup of its title.
+    fresh = {
+        (check.media_type, check.tmdb_id)
+        for check in session.scalars(
+            select(StreamingCheck).where(StreamingCheck.country == settings.country.upper())
+        )
+        if check.last_checked.date() >= today - OFFER_MAX_AGE
+    }
     offers: Offers = {}
     for row in rows:
-        if row.removed_at is None and row.last_checked.date() >= today - OFFER_MAX_AGE:
+        if row.removed_at is None and (row.media_type, row.tmdb_id) in fresh:
             offers.setdefault((row.media_type, row.tmdb_id), []).append(row)
 
     findings: list[Finding] = []
@@ -116,10 +133,7 @@ def build_report(session: Session, settings: Settings, today: date) -> Report:
         released = movie.release_date
         if movie.plex_present or released is None:
             continue
-        if not _passes_filters(settings, movie.genres, movie.rating if released <= today else None):
-            continue
-        # The upcoming query cannot filter on votes, so apply the minimum once released.
-        if released <= today and movie.vote_count is not None and movie.vote_count < settings.min_votes:
+        if not movie_wanted(settings, movie, today):
             continue
         available = offers_for("movie", movie.tmdb_id)
         if cutoff <= released <= today:
@@ -139,7 +153,7 @@ def build_report(session: Session, settings: Settings, today: date) -> Report:
         available = offers_for("tv", show.tmdb_id)
         watchable = any(o.availability_type in WATCHABLE for o in available)
         if not show.plex_present:
-            if not _passes_filters(settings, show.genres, None):
+            if not passes_filters(settings, show.genres, None):
                 continue
             first = show.first_air_date
             if first and cutoff <= first <= today:

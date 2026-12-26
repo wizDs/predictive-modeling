@@ -10,8 +10,8 @@ from database.models import Movie
 from database.repository import recorded_scan
 from integrations.http import ApiError
 from integrations.plex_client import PlexClient, PlexMovie
-from integrations.tmdb_client import TmdbClient, parse_date
-from services.matching import MatchIndex
+from integrations.tmdb_client import TmdbClient, genre_names, parse_date
+from services.matching import MatchIndex, upsert_from_plex
 
 
 def sync_plex_movies(sessions: sessionmaker[Session], plex: PlexClient) -> None:
@@ -26,32 +26,20 @@ def sync_plex_movies(sessions: sessionmaker[Session], plex: PlexClient) -> None:
 def apply_plex_movies(session: Session, items: list[PlexMovie]) -> None:
     rows = list(session.scalars(select(Movie)))
     index = MatchIndex(rows)
-    present: set[Movie] = set()
-    for item in items:
-        candidate = Movie(**vars(item), plex_present=True)
-        row = index.find(candidate)
-        if row is None:
-            row = candidate
-            session.add(row)
-            index.add(row)
-        else:
-            for name, value in vars(item).items():
-                if value is not None:
-                    setattr(row, name, value)
-            row.plex_present = True
-        present.add(row)
     for row in rows:
-        if row not in present:
-            row.plex_present = False
+        row.plex_present = False  # Set again below for everything Plex still has.
+    for item in items:
+        upsert_from_plex(session, index, Movie(**vars(item), plex_present=True), vars(item))
 
 
 def discover_movies(
     sessions: sessionmaker[Session], tmdb: TmdbClient, settings: Settings, today: date
 ) -> None:
     with recorded_scan(sessions, "movie_discovery") as scan:
+        cutoff = today - timedelta(days=settings.lookback_days)
         recent = tmdb.discover(
             "movie",
-            today - timedelta(days=settings.lookback_days),
+            cutoff,
             today,
             settings.discover_pages,
             settings.min_votes,
@@ -69,7 +57,6 @@ def discover_movies(
             index = MatchIndex(rows)
             # Re-fetch stored recent and upcoming movies too: a postponed premiere drops out of
             # both discover windows and would otherwise keep its old date.
-            cutoff = today - timedelta(days=settings.lookback_days)
             for stored in rows:
                 released = stored.release_date
                 if stored.tmdb_id and not stored.plex_present and released and released >= cutoff:
@@ -93,7 +80,7 @@ def discover_movies(
                     original_title=details.get("original_title"),
                     release_date=released,
                     year=released.year if released else None,
-                    genres=",".join(g["name"] for g in details.get("genres", [])) or None,
+                    genres=genre_names(details),
                     rating=details.get("vote_average") or None,
                     vote_count=details.get("vote_count"),
                     runtime_minutes=details.get("runtime") or None,

@@ -10,7 +10,7 @@ import httpx
 
 from database.repository import ApiCacheStore
 
-ATTEMPTS = 4
+ATTEMPTS = 5
 
 
 class ApiError(Exception):
@@ -21,10 +21,54 @@ class ApiError(Exception):
         self.status = status
 
 
+class AuthError(Exception):
+    """Rejected credentials or plan. Not an ApiError: it fails every title, so it ends a scan."""
+
+
 def _retry_delay(response: httpx.Response | None, attempt: int) -> float:
-    if response is not None and (after := response.headers.get("Retry-After", "")).isdigit():
-        return min(float(after), 60.0)
-    return float(2**attempt)
+    """The server's Retry-After header (Telegram: a body field), else exponential back-off."""
+    delay = float(2**attempt)
+    if response is not None:
+        try:
+            if header := response.headers.get("Retry-After"):
+                delay = float(header)
+            else:
+                delay = float(response.json()["parameters"]["retry_after"])
+        except (ValueError, KeyError, TypeError):
+            pass
+    return min(delay, 60.0)
+
+
+def _transient(status: int) -> bool:
+    return status == 429 or status >= 500
+
+
+def send_with_retry(
+    send: Callable[[], httpx.Response],
+    what: str,
+    sleep: Callable[[float], None],
+    retry: Callable[[int], bool] = _transient,
+) -> httpx.Response:
+    """Return the first successful response; raise ApiError or AuthError otherwise."""
+    for attempt in range(ATTEMPTS):
+        response: httpx.Response | None = None
+        try:
+            response = send()
+        except httpx.TransportError as error:
+            failure = ApiError(f"{what}: {type(error).__name__}")
+        else:
+            if response.is_success:
+                return response
+            status = response.status_code
+            if status in (401, 403):
+                raise AuthError(f"{what}: HTTP {status}")
+            failure = ApiError(f"{what}: HTTP {status}", status)
+            if not retry(status):
+                raise failure
+        if attempt == ATTEMPTS - 1:
+            break
+        sleep(_retry_delay(response, attempt))
+    raise failure
 
 
 class ApiClient:
@@ -58,28 +102,15 @@ class ApiClient:
         return body
 
     def _request(self, path: str, params: Mapping[str, Any] | None) -> Any:
-        for attempt in range(ATTEMPTS):
+        def send() -> httpx.Response:
             wait = self._min_interval - (time.monotonic() - self._last_request)
             if wait > 0:
                 self._sleep(wait)
             self._last_request = time.monotonic()
-            response: httpx.Response | None = None
-            try:
-                response = self._client.get(path, params=params)
-            except httpx.TransportError as error:
-                failure = ApiError(f"{self.name} {path}: {type(error).__name__}")
-            else:
-                if response.is_success:
-                    try:
-                        return response.json()
-                    except ValueError:
-                        raise ApiError(f"{self.name} {path}: response was not JSON") from None
-                failure = ApiError(
-                    f"{self.name} {path}: HTTP {response.status_code}", response.status_code
-                )
-                if response.status_code != 429 and response.status_code < 500:
-                    raise failure
-            if attempt == ATTEMPTS - 1:
-                raise failure
-            self._sleep(_retry_delay(response, attempt))
-        raise AssertionError("unreachable")
+            return self._client.get(path, params=params)
+
+        response = send_with_retry(send, f"{self.name} {path}", self._sleep)
+        try:
+            return response.json()
+        except ValueError:
+            raise ApiError(f"{self.name} {path}: response was not JSON") from None
