@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from config.settings import Settings
 from database.models import Episode, Movie, StreamingAvailability, StreamingCheck, TvShow, utcnow
-from database.repository import recorded_scan
+from database.repository import ApiCacheStore, recorded_scan
 from integrations.http import ApiError
 from integrations.tmdb_client import TmdbClient
 from integrations.watchmode_client import WatchmodeClient
@@ -16,7 +16,7 @@ from integrations.watchmode_client import WatchmodeClient
 log = logging.getLogger(__name__)
 
 # Watchmode's free plan requires cached data to be refreshed or deleted within 30 days.
-WATCHMODE_MAX_AGE = timedelta(days=30)
+WATCHMODE_MAX_AGE = timedelta(days=29)  # A day of margin for a daily schedule.
 
 
 def candidates(session: Session, settings: Settings, today: date) -> list[tuple[str, int]]:
@@ -47,7 +47,19 @@ def candidates(session: Session, settings: Settings, today: date) -> list[tuple[
         )
         .distinct()
     )
+    # Titles the report lists as available must keep being rechecked, however old they are.
+    listed = session.scalars(
+        select(Movie.tmdb_id)
+        .join(
+            StreamingAvailability,
+            (StreamingAvailability.tmdb_id == Movie.tmdb_id)
+            & (StreamingAvailability.media_type == "movie"),
+        )
+        .where(Movie.plex_present.is_(False), StreamingAvailability.removed_at.is_(None))
+        .distinct()
+    )
     found = [("tv", i) for i in followed] + [("movie", i) for i in movies] + [("tv", i) for i in new_shows]
+    found += [("movie", i) for i in listed]
     return list(dict.fromkeys((media, i) for media, i in found if i is not None))
 
 
@@ -134,6 +146,7 @@ def scan_streaming(
     with recorded_scan(sessions, "streaming") as scan:
         with sessions.begin() as session:
             purge_expired_watchmode_data(session, utcnow())
+        ApiCacheStore(sessions).purge("watchmode:", WATCHMODE_MAX_AGE)
         with sessions() as session:
             checks = {(c.media_type, c.tmdb_id): c for c in session.scalars(
                 select(StreamingCheck).where(StreamingCheck.country == country)

@@ -65,7 +65,15 @@ def discover_movies(
         )
         ids = dict.fromkeys(result["id"] for results in (recent, upcoming) for result in results)
         with sessions() as session:
-            index = MatchIndex(list(session.scalars(select(Movie))))
+            rows = list(session.scalars(select(Movie)))
+            index = MatchIndex(rows)
+            # Re-fetch stored recent and upcoming movies too: a postponed premiere drops out of
+            # both discover windows and would otherwise keep its old date.
+            cutoff = today - timedelta(days=settings.lookback_days)
+            for stored in rows:
+                released = stored.release_date
+                if stored.tmdb_id and not stored.plex_present and released and released >= cutoff:
+                    ids[stored.tmdb_id] = None
             for tmdb_id in ids:
                 try:
                     details = tmdb.movie(tmdb_id)
@@ -82,6 +90,7 @@ def discover_movies(
                     year=released.year if released else None,
                     genres=",".join(g["name"] for g in details.get("genres", [])) or None,
                     rating=details.get("vote_average") or None,
+                    vote_count=details.get("vote_count"),
                     runtime_minutes=details.get("runtime") or None,
                 )
                 row = index.find(found)
@@ -92,8 +101,14 @@ def discover_movies(
                     # Fill in TMDb facts without overwriting what Plex says about its own copy.
                     row.tmdb_id = row.tmdb_id or found.tmdb_id
                     row.imdb_id = row.imdb_id or found.imdb_id
-                    row.release_date = found.release_date or row.release_date
-                    row.year = row.year or found.year
+                    if row.plex_present:
+                        row.release_date = row.release_date or found.release_date
+                        row.year = row.year or found.year
+                    else:
+                        # TMDb is authoritative here, including a date that has been withdrawn.
+                        row.release_date = found.release_date
+                        row.year = found.year or row.year
+                    row.vote_count = found.vote_count
                     row.genres = found.genres or row.genres
                     row.rating = found.rating or row.rating
                 session.commit()

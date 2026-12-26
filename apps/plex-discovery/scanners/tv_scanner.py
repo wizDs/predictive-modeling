@@ -76,6 +76,13 @@ def apply_show_details(row: TvShow, details: dict[str, Any]) -> None:
     row.rating = details.get("vote_average") or row.rating
     row.status = details.get("status")
 
+    listed = {data["season_number"] for data in details.get("seasons", [])}
+    # Drop what TMDb no longer announces, keeping anything Plex actually has.
+    for stale in [s for s in row.seasons if s.season_number not in listed]:
+        row.seasons.remove(stale)
+    for gone in [e for e in row.episodes if e.season_number not in listed and not e.plex_present]:
+        row.episodes.remove(gone)
+
     seasons = {s.season_number: s for s in row.seasons}
     for data in details.get("seasons", []):
         number = data["season_number"]
@@ -112,6 +119,13 @@ def apply_season(row: TvShow, season: dict[str, Any]) -> None:
         episode.tmdb_id = data["id"]
         episode.title = data.get("name") or episode.title
         episode.air_date = parse_date(data.get("air_date"))
+
+    # Episodes TMDb removed or renumbered would otherwise "air" on their old date.
+    number = season["season_number"]
+    listed = {data["episode_number"] for data in season.get("episodes", [])}
+    for gone in [e for e in row.episodes if e.season_number == number and not e.plex_present]:
+        if gone.episode_number not in listed:
+            row.episodes.remove(gone)
 
 
 def monitor_shows(sessions: sessionmaker[Session], tmdb: TmdbClient) -> None:

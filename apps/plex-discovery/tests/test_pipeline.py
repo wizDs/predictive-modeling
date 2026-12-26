@@ -8,11 +8,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from config.settings import Settings
 from conftest import TODAY, fake_api
-from database.models import Episode, Movie, ScanHistory, StreamingAvailability, TvShow, utcnow
+from database.models import ApiCache, Episode, Movie, ScanHistory, StreamingAvailability, TvShow, utcnow
 from integrations.plex_client import PlexEpisode, PlexMovie, PlexShow
+from database.repository import ApiCacheStore
 from integrations.tmdb_client import TmdbClient
 from scanners.movie_scanner import discover_movies, sync_plex_movies
-from scanners.streaming_scanner import record_availability, scan_streaming
+from scanners.streaming_scanner import candidates, record_availability, scan_streaming
 from scanners.tv_scanner import discover_shows, monitor_shows, sync_plex_shows
 from services.discovery import Report, build_report
 from services.reporting import notify, write_report
@@ -66,9 +67,9 @@ ROUTES: dict[str, Any] = {
             {"season_number": 3, "air_date": None},
         ],
     },
-    "/tv/9/season/1": {"episodes": [episode(1, 1, "2024-01-01")]},
-    "/tv/9/season/2": {"episodes": [episode(1, 2, day(-7)), episode(2, 2, day(7)), episode(3, 2, None)]},
-    "/tv/9/season/3": {"episodes": []},
+    "/tv/9/season/1": {"season_number": 1, "episodes": [episode(1, 1, "2024-01-01")]},
+    "/tv/9/season/2": {"season_number": 2, "episodes": [episode(1, 2, day(-7)), episode(2, 2, day(7)), episode(3, 2, None)]},
+    "/tv/9/season/3": {"season_number": 3, "episodes": []},
     "/movie/2/watch/providers": {"results": {"DK": {"flatrate": [{"provider_name": "Netflix"}]}}},
     "/tv/9/watch/providers": {"results": {"DK": {"flatrate": [{"provider_name": "Max"}]}}},
 }
@@ -161,3 +162,52 @@ def test_failing_notification_is_retried_later(sessions: sessionmaker[Session], 
     assert not notify(sessions, report, {"test": broken}, TODAY)
     assert notify(sessions, report, {"test": lambda s, t, h: sent.append(t)}, TODAY)
     assert sent
+
+
+def test_postponed_movie_and_dropped_episode_are_not_new(
+    sessions: sessionmaker[Session], settings: Settings
+) -> None:
+    routes = dict(ROUTES)
+    full_scan(sessions, settings, FakePlex())
+
+    routes["/discover/movie"] = {"results": [], "total_pages": 1}
+    routes["/movie/3"] = movie(3, "Future Film", day(400), "tt102")
+    routes["/tv/9/season/2"] = {"season_number": 2, "episodes": [episode(1, 2, day(-7))]}
+    with sessions.begin() as session:
+        session.query(ApiCache).delete()
+    tmdb = TmdbClient(fake_api(sessions, routes))
+    discover_movies(sessions, tmdb, settings, TODAY)
+    monitor_shows(sessions, tmdb)
+
+    with sessions() as session:
+        report = build_report(session, settings, TODAY + timedelta(days=31))
+    assert "Future Film (2027)" not in titles(report, "new_movies")
+    assert titles(report, "new_episodes") == ["Followed (2024) S02E01 - Part 1"]
+
+
+def test_min_votes_applies_after_release(sessions: sessionmaker[Session], settings: Settings) -> None:
+    full_scan(sessions, settings, FakePlex())
+    with sessions.begin() as session:
+        session.query(Movie).update({Movie.vote_count: 3})
+    with sessions() as session:
+        report = build_report(session, settings.model_copy(update={"min_votes": 500}), TODAY)
+    assert titles(report, "new_movies") == []
+    assert titles(report, "upcoming_movies") == ["Future Film (2026)"]
+
+
+def test_old_offers_are_rechecked_and_expire(sessions: sessionmaker[Session], settings: Settings) -> None:
+    full_scan(sessions, settings, FakePlex())
+    much_later = TODAY + timedelta(days=500)
+    with sessions() as session:
+        assert ("movie", 2) in candidates(session, settings, much_later)
+        report = build_report(session, settings, date.today() + timedelta(days=500))
+    assert titles(report, "missing") == []
+
+
+def test_expired_watchmode_cache_is_deleted(sessions: sessionmaker[Session]) -> None:
+    store = ApiCacheStore(sessions)
+    store.put("watchmode:/a", 1)
+    store.put("tmdb:/a", 1)
+    store.purge("watchmode:", timedelta(0))
+    with sessions() as session:
+        assert list(session.scalars(select(ApiCache.key))) == ["tmdb:/a"]

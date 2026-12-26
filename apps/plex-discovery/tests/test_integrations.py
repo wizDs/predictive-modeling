@@ -10,7 +10,7 @@ from integrations.http import ApiError
 from integrations.plex_client import PlexClient, parse_guids
 from integrations.tmdb_client import TmdbClient
 from integrations.watchmode_client import WatchmodeClient
-from notifications.webhook import split_message
+from notifications.webhook import post_json, split_message
 
 
 def test_parse_guids() -> None:
@@ -85,3 +85,12 @@ def test_watchmode_sources_and_quota(sessions: sessionmaker[Session]) -> None:
 
 def test_split_message() -> None:
     assert split_message("aaaa\nbbbb\ncc", 7) == ["aaaa", "bbbb\ncc"]
+
+
+def test_webhook_waits_out_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers = iter([httpx.Response(429, headers={"Retry-After": "0.5"}), httpx.Response(204)])
+    delays: list[float] = []
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: next(answers))
+    monkeypatch.setattr("time.sleep", delays.append)
+    post_json("discord", "http://test", {"content": "x"})
+    assert delays == [0.5]

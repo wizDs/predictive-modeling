@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from database.models import ApiCache, ReportedItem, ScanHistory, utcnow
@@ -29,6 +29,15 @@ class ApiCacheStore:
     def put(self, key: str, value: Any) -> None:
         with self._sessions.begin() as session:
             session.merge(ApiCache(key=key, body=json.dumps(value), fetched_at=utcnow()))
+
+    def purge(self, prefix: str, older_than: timedelta) -> None:
+        with self._sessions.begin() as session:
+            session.execute(
+                delete(ApiCache).where(
+                    ApiCache.key.startswith(prefix, autoescape=True),
+                    ApiCache.fetched_at < utcnow() - older_than,
+                )
+            )
 
 
 class ScanRecord:

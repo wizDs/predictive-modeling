@@ -12,6 +12,16 @@ from database.repository import has_successful_scan
 
 # Availability that costs nothing extra to watch.
 WATCHABLE = ("sub", "free")
+# An offer not confirmed for this long is no longer presented as current.
+OFFER_MAX_AGE = timedelta(days=30)
+# TMDb names some TV genres differently from the movie genres.
+TV_GENRE_ALIASES = {
+    "science fiction": "sci-fi & fantasy",
+    "fantasy": "sci-fi & fantasy",
+    "action": "action & adventure",
+    "adventure": "action & adventure",
+    "war": "war & politics",
+}
 TYPE_LABELS = {"sub": "stream", "free": "free", "rent": "rent", "buy": "buy", "tve": "TV login"}
 
 SECTIONS = {
@@ -56,6 +66,7 @@ def _providers(offers: list[StreamingAvailability]) -> str:
 
 def _passes_filters(settings: Settings, genres: str | None, rating: float | None) -> bool:
     wanted = settings.genre_filter
+    wanted |= {TV_GENRE_ALIASES[g] for g in wanted if g in TV_GENRE_ALIASES}
     if wanted and not wanted & {g.casefold() for g in (genres or "").split(",")}:
         return False
     return rating is None or rating >= settings.min_rating
@@ -79,7 +90,7 @@ def build_report(session: Session, settings: Settings, today: date) -> Report:
     )
     offers: Offers = {}
     for row in rows:
-        if row.removed_at is None:
+        if row.removed_at is None and row.last_checked.date() >= today - OFFER_MAX_AGE:
             offers.setdefault((row.media_type, row.tmdb_id), []).append(row)
 
     findings: list[Finding] = []
@@ -106,6 +117,9 @@ def build_report(session: Session, settings: Settings, today: date) -> Report:
         if movie.plex_present or released is None:
             continue
         if not _passes_filters(settings, movie.genres, movie.rating if released <= today else None):
+            continue
+        # The upcoming query cannot filter on votes, so apply the minimum once released.
+        if released <= today and movie.vote_count is not None and movie.vote_count < settings.min_votes:
             continue
         available = offers_for("movie", movie.tmdb_id)
         if cutoff <= released <= today:
@@ -155,12 +169,14 @@ def build_report(session: Session, settings: Settings, today: date) -> Report:
             title = f"{name} S{episode.season_number:02}E{episode.episode_number:02}"
             if episode.title:
                 title = f"{title} - {episode.title}"
+            # Not the row ID: SQLite can reuse it after an episode is deleted.
+            key = f"{show.id}:{episode.season_number}:{episode.episode_number}"
             if cutoff <= airs <= today:
-                add("new_episodes", str(episode.id), title, airs, False, available)
+                add("new_episodes", key, title, airs, False, available)
                 if watchable:
-                    add("missing", f"episode:{episode.id}", title, airs, False, available)
+                    add("missing", f"episode:{key}", title, airs, False, available)
             elif today < airs <= horizon:
-                add("upcoming_episodes", f"{episode.id}:{airs}", title, airs, False, available)
+                add("upcoming_episodes", f"{key}:{airs}", title, airs, False, available)
 
     for row in rows:
         if row.availability_type not in WATCHABLE or (row.media_type, row.tmdb_id) not in names:

@@ -25,6 +25,7 @@ class Movie(Base):
     year: Mapped[int | None]
     genres: Mapped[str | None]
     rating: Mapped[float | None]
+    vote_count: Mapped[int | None]
     runtime_minutes: Mapped[int | None]
     resolution: Mapped[str | None]
     watched: Mapped[bool] = mapped_column(default=False)
