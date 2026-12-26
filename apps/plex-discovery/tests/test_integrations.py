@@ -110,3 +110,22 @@ def test_rejected_credentials_are_not_a_per_title_error(sessions: sessionmaker[S
     api = fake_api(sessions, {"/x": lambda _: httpx.Response(401)})
     with pytest.raises(AuthError):
         api.get("/x")
+
+
+@pytest.mark.parametrize(
+    ("error", "attempts"), [(httpx.ReadTimeout, 1), (httpx.ConnectError, 5)]
+)
+def test_webhook_only_resends_what_cannot_have_arrived(
+    monkeypatch: pytest.MonkeyPatch, error: type[httpx.TransportError], attempts: int
+) -> None:
+    calls: list[int] = []
+
+    def post(*args: object, **kwargs: object) -> httpx.Response:
+        calls.append(1)
+        raise error("boom")
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    with pytest.raises(ApiError):
+        post_json("discord", "http://test", {"content": "x"})
+    assert len(calls) == attempts

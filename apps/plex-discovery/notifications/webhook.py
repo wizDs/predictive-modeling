@@ -20,10 +20,12 @@ def split_message(text: str, limit: int) -> list[str]:
 
 
 def post_json(channel: str, url: str, payload: dict[str, str]) -> None:
-    # Only 429 is retried: after other failures the message may already have been delivered.
+    # Retry only when the message cannot have been delivered: rate limited, or never connected.
+    # After a read timeout or a server error it may already have arrived.
     send_with_retry(
         lambda: httpx.post(url, json=payload, timeout=30),
         channel,
         time.sleep,
         retry=lambda status: status == 429,
+        retry_errors=(httpx.ConnectError, httpx.ConnectTimeout),
     )

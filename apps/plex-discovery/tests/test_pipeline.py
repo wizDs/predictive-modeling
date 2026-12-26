@@ -8,10 +8,20 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from config.settings import Settings
 from conftest import TODAY, fake_api
-from database.models import ApiCache, Episode, Movie, ScanHistory, StreamingAvailability, TvShow, utcnow
+from database.models import (
+    ApiCache,
+    Episode,
+    Movie,
+    ScanHistory,
+    StreamingAvailability,
+    StreamingCheck,
+    TvShow,
+    utcnow,
+)
 from integrations.plex_client import PlexEpisode, PlexMovie, PlexShow
 from database.repository import ApiCacheStore
 from integrations.tmdb_client import TmdbClient
+from integrations.watchmode_client import WatchmodeClient
 from scanners.movie_scanner import discover_movies, sync_plex_movies
 from scanners.streaming_scanner import candidates, record_availability, scan_streaming
 from scanners.tv_scanner import discover_shows, monitor_shows, sync_plex_shows
@@ -263,3 +273,25 @@ def test_postponed_new_series_is_refreshed(
     with sessions() as session:
         report = build_report(session, settings, TODAY + timedelta(days=11))
     assert titles(report, "new_series") == []
+
+
+def test_watchmode_spends_the_last_credits_on_cached_ids(
+    sessions: sessionmaker[Session], settings: Settings
+) -> None:
+    with sessions.begin() as session:
+        for tmdb_id in (1, 2):
+            session.add(Movie(tmdb_id=tmdb_id, title=f"Film {tmdb_id}", release_date=TODAY))
+    routes: dict[str, Any] = {
+        "/status/": {"quota": 10, "quotaUsed": 8},
+        "/search/": {"title_results": [{"id": 42}]},
+        "/title/42/sources/": [],
+    }
+    watchmode = WatchmodeClient(fake_api(sessions, routes))
+    for tmdb_id in (1, 2):
+        watchmode.sources("movie", tmdb_id, "US")  # Resolves and caches both IDs.
+
+    tmdb = TmdbClient(fake_api(sessions, {}))
+    scan_streaming(sessions, tmdb, watchmode, settings, TODAY)
+
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(StreamingCheck)) == 2

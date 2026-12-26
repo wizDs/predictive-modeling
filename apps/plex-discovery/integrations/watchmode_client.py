@@ -28,8 +28,16 @@ class WatchmodeClient:
         status = self.status()
         return status["quota"] - status["quotaUsed"]
 
+    def lookup_cost(self, media_type: str, tmdb_id: int) -> int:
+        """Credits a sources() call will use at most: 1, plus 1 if the ID must be resolved."""
+        cached = self._api.is_cached("/search/", self._id_params(media_type, tmdb_id), ID_TTL)
+        return 1 if cached else 2
+
+    def _id_params(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
+        return {"search_field": f"tmdb_{media_type}_id", "search_value": tmdb_id}
+
     def _watchmode_id(self, media_type: str, tmdb_id: int) -> int | None:
-        params = {"search_field": f"tmdb_{media_type}_id", "search_value": tmdb_id}
+        params = self._id_params(media_type, tmdb_id)
         results = self._api.get("/search/", params, ID_TTL)["title_results"]
         return results[0]["id"] if results else None
 

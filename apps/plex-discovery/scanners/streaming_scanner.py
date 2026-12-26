@@ -159,11 +159,12 @@ def scan_streaming(
         for media_type, tmdb_id in due[: settings.streaming_max_titles]:
             try:
                 if watchmode:
-                    if credits < 2:
-                        log.warning("Watchmode monthly credits are used up; stopping early")
-                        scan.failed += 1
-                        break
-                    credits -= 2  # At most: ID lookup plus sources.
+                    cost = watchmode.lookup_cost(media_type, tmdb_id)
+                    if credits < cost:
+                        # A cheaper title further down the queue may still fit.
+                        scan.fail(f"{media_type} {tmdb_id}", RuntimeError("no Watchmode credits left"))
+                        continue
+                    credits -= cost
                     offers = watchmode.sources(media_type, tmdb_id, country)
                 else:
                     offers = tmdb.watch_providers(media_type, tmdb_id, country)

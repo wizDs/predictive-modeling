@@ -48,6 +48,9 @@ def send_with_retry(
     what: str,
     sleep: Callable[[float], None],
     retry: Callable[[int], bool] = _transient,
+    retry_errors: type[httpx.TransportError] | tuple[type[httpx.TransportError], ...] = (
+        httpx.TransportError
+    ),
 ) -> httpx.Response:
     """Return the first successful response; raise ApiError or AuthError otherwise."""
     for attempt in range(ATTEMPTS):
@@ -56,6 +59,8 @@ def send_with_retry(
             response = send()
         except httpx.TransportError as error:
             failure = ApiError(f"{what}: {type(error).__name__}")
+            if not isinstance(error, retry_errors):
+                raise failure from None
         else:
             if response.is_success:
                 return response
@@ -91,9 +96,15 @@ class ApiClient:
         self._sleep = sleep
         self._last_request = 0.0
 
+    def is_cached(self, path: str, params: Mapping[str, Any], ttl: timedelta) -> bool:
+        return self._cache is not None and self._cache.get(self._key(path, params), ttl) is not None
+
+    def _key(self, path: str, params: Mapping[str, Any] | None) -> str:
+        return f"{self.name}:{path}?{json.dumps(params or {}, sort_keys=True)}"
+
     def get(self, path: str, params: Mapping[str, Any] | None = None, ttl: timedelta | None = None) -> Any:
         """GET a JSON document, served from the cache when it is younger than ttl."""
-        key = f"{self.name}:{path}?{json.dumps(params or {}, sort_keys=True)}"
+        key = self._key(path, params)
         if self._cache and ttl and (cached := self._cache.get(key, ttl)) is not None:
             return cached
         body = self._request(path, params)
