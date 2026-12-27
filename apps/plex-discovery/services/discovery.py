@@ -25,6 +25,7 @@ TV_GENRE_ALIASES = {
 TYPE_LABELS = {"sub": "stream", "free": "free", "rent": "rent", "buy": "buy", "tve": "TV login"}
 
 SECTIONS = {
+    "behind": "Your series with released episodes you don't have",
     "new_movies": "New movies",
     "new_episodes": "New episodes",
     "new_seasons": "New seasons",
@@ -176,6 +177,27 @@ def build_report(session: Session, settings: Settings, today: date) -> Report:
                 premiere is None and not in_plex and number > max(aired, default=0)
             ):
                 add("upcoming_seasons", f"{show.id}:{number}:{premiere}", title, premiere, in_plex, available)
+        # Every released episode Plex lacks, however old: one row per series.
+        behind = sorted(
+            (e.season_number, e.episode_number, e.air_date)
+            for e in show.episodes
+            if not e.plex_present and e.season_number > 0 and e.air_date and e.air_date <= today
+        )
+        if behind:
+            (first_s, first_e, _), (last_s, last_e, _) = behind[0], behind[-1]
+            span = f"S{first_s:02}E{first_e:02}"
+            if len(behind) > 1:
+                span += f" to S{last_s:02}E{last_e:02}"
+            noun = "episode" if len(behind) == 1 else "episodes"
+            add(
+                "behind",
+                # Changes when another episode airs, so the series is highlighted again.
+                f"{show.id}:{last_s}:{last_e}",
+                f"{name}: {len(behind)} {noun}, {span}",
+                max(aired_on for _, _, aired_on in behind),
+                True,
+                available,
+            )
         for episode in show.episodes:
             airs = episode.air_date
             if episode.plex_present or episode.season_number == 0 or airs is None:
@@ -210,5 +232,10 @@ def build_report(session: Session, settings: Settings, today: date) -> Report:
         if not has_successful_scan(session, scan_type)
     ]
     order = list(SECTIONS)
-    findings.sort(key=lambda f: (order.index(f.section), f.when or date.max, f.title))
+    def position(finding: Finding) -> tuple[int, int, str]:
+        day = (finding.when or date.max).toordinal()
+        # Soonest first, except that the series you are behind on read best newest first.
+        return order.index(finding.section), -day if finding.section == "behind" else day, finding.title
+
+    findings.sort(key=position)
     return Report(findings, warnings)

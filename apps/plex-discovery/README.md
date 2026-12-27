@@ -52,6 +52,8 @@ Watchmode / TMDb ───┘
   are never merged on title.
 - **TV:** for each show in Plex, the latest season you have and every later one are checked.
   Missing episodes in *older* seasons are not reported. Specials (season 0) are ignored.
+- **Series you are behind on:** every series in Plex with released episodes you lack, one row
+  each, however long ago they aired.
 - **New / upcoming:** "new" means premiered within `LOOKBACK_DAYS`; "upcoming" means within
   `HORIZON_DAYS`. Announced seasons without a date are listed as upcoming.
 - **Discovery:** the `DISCOVER_PAGES` most popular pages (20 titles each) from TMDb. Movie

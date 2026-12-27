@@ -295,3 +295,16 @@ def test_watchmode_spends_the_last_credits_on_cached_ids(
 
     with sessions() as session:
         assert session.scalar(select(func.count()).select_from(StreamingCheck)) == 2
+
+
+def test_series_behind_are_listed_however_old_the_episodes(
+    sessions: sessionmaker[Session], settings: Settings
+) -> None:
+    full_scan(sessions, settings, FakePlex())
+    much_later = TODAY + timedelta(days=400)
+    with sessions() as session:
+        report = build_report(session, settings, much_later)
+        assert ("tv", 9) in candidates(session, settings, much_later)
+
+    assert titles(report, "new_episodes") == []
+    assert titles(report, "behind") == ["Followed (2024): 2 episodes, S02E01 to S02E02"]

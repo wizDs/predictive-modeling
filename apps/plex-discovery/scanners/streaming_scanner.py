@@ -29,7 +29,8 @@ def candidates(session: Session, settings: Settings, today: date) -> list[tuple[
         .where(
             TvShow.plex_present,
             Episode.plex_present.is_(False),
-            Episode.air_date.between(cutoff, today),
+            Episode.season_number > 0,
+            Episode.air_date <= today,
         )
     )
     # Titles the report lists as available must keep being rechecked, however old they are.
