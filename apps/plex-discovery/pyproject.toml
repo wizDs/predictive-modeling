@@ -1,0 +1,32 @@
+[project]
+name = "plex-discovery"
+version = "0.1.0"
+description = "Compare new movies, episodes and Danish streaming availability with a Plex library"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "apscheduler>=3.11,<4",
+    "httpx>=0.28",
+    "plexapi>=4.17",
+    "pydantic-settings>=2.7",
+    "sqlalchemy>=2.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15",
+    "pytest>=8.3",
+    "ruff>=0.9",
+]
+
+[tool.mypy]
+python_version = "3.13"
+namespace_packages = true
+explicit_package_bases = true
+ignore_missing_imports = true
+show_error_codes = true
+exclude = "(^|/)(\\.venv|\\.mypy_cache|\\.pytest_cache|__pycache__)(/|$)"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
